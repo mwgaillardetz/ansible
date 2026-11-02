@@ -1,0 +1,212 @@
+---
+- name: Require a supported Windows x64 host with Remote Desktop hosting
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.os_family == 'Windows'
+      - ansible_facts.architecture == '64-bit'
+      - ansible_facts.distribution_version is version('10.0.17763', '>=')
+    fail_msg: Use x64 Windows 10 1809 or newer, Windows 11, or Server 2019 or newer. Home editions cannot host RDP.
+
+- name: Reject Windows Home editions and domain controllers
+  ansible.windows.win_powershell:
+    script: |
+      $Ansible.Changed = $false
+      $os = Get-CimInstance Win32_OperatingSystem
+      $edition = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').EditionID
+      if ($edition -match '^(Core|Starter)' -or $os.ProductType -eq 2) {
+          throw 'Windows Home editions and domain controllers are not supported.'
+      }
+
+- name: Allow the requested short local password
+  community.windows.win_security_policy:
+    section: System Access
+    key: '{{ item.key }}'
+    value: '{{ item.value }}'
+  loop:
+    - {key: MinimumPasswordLength, value: 4}
+    - {key: PasswordComplexity, value: 0}
+  when: windows_bootstrap_relax_password_policy | bool
+
+- name: Create the local administrator and Remote Desktop user
+  ansible.windows.win_user:
+    name: '{{ windows_bootstrap_username }}'
+    password: '{{ windows_bootstrap_password }}'
+    update_password: always
+    state: present
+    account_disabled: false
+    password_expired: false
+    groups:
+      - S-1-5-32-544
+      - S-1-5-32-555
+    groups_action: add
+  no_log: true
+
+- name: Grant Remote Desktop logon rights without removing existing assignments
+  ansible.windows.win_user_right:
+    name: SeRemoteInteractiveLogonRight
+    users:
+      - '{{ ansible_facts.hostname }}\{{ windows_bootstrap_username }}'
+    action: add
+
+- name: Check the .NET Framework prerequisite for modern Chocolatey
+  ansible.windows.win_reg_stat:
+    path: HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full
+    name: Release
+  register: windows_bootstrap_netfx
+
+- name: Prepare older Windows installations for Chocolatey 2
+  when: windows_bootstrap_netfx.value | default(0) | int < 528040
+  block:
+    - name: Bootstrap Chocolatey 1.4 for older .NET Framework installations
+      chocolatey.chocolatey.win_chocolatey:
+        name: chocolatey
+        version: '1.4.0'
+        state: present
+
+    - name: Install the .NET Framework 4.8 prerequisite
+      chocolatey.chocolatey.win_chocolatey:
+        name: netfx-4.8
+        state: present
+
+    - name: Require a reboot to finish .NET Framework before continuing
+      ansible.builtin.assert:
+        that: windows_bootstrap_reboot | bool
+        fail_msg: .NET Framework 4.8 was installed. Reboot manually and rerun, or enable windows_bootstrap_reboot.
+
+    - name: Reboot after installing .NET Framework 4.8
+      ansible.windows.win_reboot:
+        reboot_timeout: 3600
+
+- name: Install Chocolatey
+  chocolatey.chocolatey.win_chocolatey:
+    name: chocolatey
+    state: latest
+
+- name: Install or update requested x64 software
+  chocolatey.chocolatey.win_chocolatey:
+    name: '{{ item }}'
+    state: '{{ windows_bootstrap_package_state }}'
+    architecture: default
+    timeout: 3600
+  loop: '{{ windows_bootstrap_packages }}'
+  register: windows_bootstrap_software
+
+- name: Reboot after software installation when requested by an installer
+  ansible.windows.win_reboot:
+    reboot_timeout: 3600
+  when:
+    - windows_bootstrap_reboot | bool
+    - windows_bootstrap_software.results | selectattr('rc', 'defined') | selectattr('rc', 'in', [1641, 3010]) | list | length > 0
+
+- name: Install built-in OpenSSH client and server capabilities
+  ansible.windows.win_capability:
+    name:
+      - OpenSSH.Client~~~~0.0.1.0
+      - OpenSSH.Server~~~~0.0.1.0
+    state: present
+  register: windows_bootstrap_openssh
+
+- name: Reboot after OpenSSH installation if needed
+  ansible.windows.win_reboot:
+  when:
+    - windows_bootstrap_reboot | bool
+    - windows_bootstrap_openssh.reboot_required
+
+- name: Configure PowerShell 7 as the SSH shell for all users
+  ansible.windows.win_regedit:
+    path: HKLM:\SOFTWARE\OpenSSH
+    name: DefaultShell
+    data: '{{ windows_bootstrap_pwsh_path }}'
+    type: string
+
+- name: Enable and start OpenSSH
+  ansible.windows.win_service:
+    name: sshd
+    start_mode: auto
+    state: started
+
+- name: Enable password authentication in the global SSH configuration
+  community.windows.win_lineinfile:
+    path: C:\ProgramData\ssh\sshd_config
+    regex: '^\s*#?\s*PasswordAuthentication\s+'
+    line: PasswordAuthentication yes
+    insertbefore: '^Match\s'
+    validate: 'C:\Windows\System32\OpenSSH\sshd.exe -t -f %s'
+  register: windows_bootstrap_sshd_config
+
+- name: Restart SSH when authentication settings change
+  ansible.windows.win_service:
+    name: sshd
+    state: restarted
+  when: windows_bootstrap_sshd_config is changed
+
+- name: Enable Remote Desktop with Network Level Authentication
+  ansible.windows.win_regedit:
+    path: '{{ item.path }}'
+    name: '{{ item.name }}'
+    data: '{{ item.data }}'
+    type: dword
+  loop:
+    - path: HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server
+      name: fDenyTSConnections
+      data: 0
+    - path: HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp
+      name: UserAuthentication
+      data: 1
+
+- name: Enable and start Remote Desktop Services and WinRM
+  ansible.windows.win_service:
+    name: '{{ item }}'
+    start_mode: auto
+    state: started
+  loop:
+    - TermService
+    - WinRM
+
+- name: Allow SSH and Remote Desktop through Windows Firewall
+  ansible.windows.win_firewall_rule:
+    name: 'Windows bootstrap {{ item.name }}'
+    localport: '{{ item.port }}'
+    remoteip: '{{ windows_bootstrap_firewall_remote_addresses }}'
+    protocol: tcp
+    direction: in
+    action: allow
+    enabled: true
+    state: present
+  loop:
+    - {name: SSH, port: 22}
+    - {name: RDP, port: 3389}
+
+- name: Enable server-side WinRM CredSSP authentication
+  ansible.windows.win_powershell:
+    script: |
+      $Ansible.Changed = $false
+      if ((Get-Item WSMan:\localhost\Service\Auth\CredSSP).Value -ne 'true') {
+          Enable-WSManCredSSP -Role Server -Force | Out-Null
+          $Ansible.Changed = $true
+      }
+
+- name: Allow local PowerShell profiles to run
+  ansible.windows.win_powershell:
+    script: |
+      $Ansible.Changed = $false
+      if ((Get-ExecutionPolicy -Scope LocalMachine) -ne 'RemoteSigned') {
+          Set-ExecutionPolicy -Scope LocalMachine -ExecutionPolicy RemoteSigned -Force
+          $Ansible.Changed = $true
+      }
+  when: windows_bootstrap_interactive_pwsh | bool
+
+- name: Make interactive Windows PowerShell consoles launch PowerShell 7 for all users
+  community.windows.win_lineinfile:
+    path: C:\Windows\System32\WindowsPowerShell\v1.0\profile.ps1
+    create: true
+    line: >-
+      if ($Host.Name -eq 'ConsoleHost' -and [Environment]::UserInteractive -and
+      [Environment]::CommandLine -notmatch '(?i)\s-(c(ommand)?|e(ncodedcommand)?|f(ile)?|n(oninteractive)?)\b')
+      { & '{{ windows_bootstrap_pwsh_path }}'; exit $LASTEXITCODE }
+  when: windows_bootstrap_interactive_pwsh | bool
+
+- name: Add an all-users PowerShell 7 Start menu shortcut
+  community.windows.win_shortcut:
+    src: '{{ windows_bootstrap_pwsh_path }}'
+    dest: C:\ProgramData\Microsoft\Windows\Start Menu\Programs\PowerShell 7.lnk

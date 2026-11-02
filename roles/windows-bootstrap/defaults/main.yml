@@ -1,0 +1,23 @@
+---
+windows_bootstrap_username: majinfoo
+windows_bootstrap_password: '3232'
+# Required for the requested four-digit password; affects all local accounts.
+windows_bootstrap_relax_password_policy: true
+windows_bootstrap_package_state: latest
+windows_bootstrap_reboot: true
+windows_bootstrap_firewall_remote_addresses: any
+windows_bootstrap_interactive_pwsh: true
+windows_bootstrap_pwsh_path: 'C:\Program Files\PowerShell\7\pwsh.exe'
+windows_bootstrap_packages:
+  - powershell-core
+  - vlc
+  - sublimetext4
+  - qbittorrent
+  - everything
+  - dotnet-sdk
+  - firefox
+  - 7zip
+  - wiztree
+  - python3
+  - nodejs
+  - winscp

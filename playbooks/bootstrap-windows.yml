@@ -1,0 +1,6 @@
+---
+- name: Bootstrap new Windows installations
+  hosts: "{{ target | default('windows') }}"
+  gather_facts: true
+  roles:
+    - role: ../roles/windows-bootstrap
