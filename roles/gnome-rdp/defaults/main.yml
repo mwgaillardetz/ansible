@@ -1,0 +1,12 @@
+---
+rdp_user: majinfoo
+rdp_port: 3389
+rdp_address: "{{ ansible_facts.default_ipv4.address }}"
+# A saved password is kept on subsequent runs, even when using Vault.
+rdp_rotate_credentials: false
+
+# Separate socket-activated Windows VM forward. Enable only on the VM host.
+rdp_nightcity: false
+rdp_nightcity_listen: "{{ rdp_address }}"
+rdp_nightcity_port: 3390
+rdp_nightcity_destination: "192.168.122.130:3389"

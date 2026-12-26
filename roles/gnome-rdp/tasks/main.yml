@@ -1,0 +1,84 @@
+---
+- name: Check the platform and listener settings
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.distribution == 'Ubuntu'
+      - ansible_facts.distribution_version is version('26.04', '>=')
+      - ansible_facts.service_mgr == 'systemd'
+      - rdp_user is match('^[a-z_][a-z0-9_-]*$')
+      - 1024 <= rdp_port | int <= 65535
+      - not rdp_nightcity | bool or (1024 <= rdp_nightcity_port | int <= 65535 and rdp_port | int != rdp_nightcity_port | int)
+      - rdp_address is match('^[0-9.]+$')
+    fail_msg: Use Ubuntu 26.04+ with systemd, an existing desktop user, an IPv4 address and distinct unprivileged ports.
+
+- name: Look up the desktop account
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ rdp_user }}"
+
+- name: Identify the desktop home and systemd user bus
+  ansible.builtin.set_fact:
+    rdp_home: "{{ ansible_facts.getent_passwd[rdp_user][4] }}"
+    rdp_runtime: "/run/user/{{ ansible_facts.getent_passwd[rdp_user][1] }}"
+    rdp_session: "gnome-headless-session@{{ rdp_user }}.service"
+
+- name: Require a non-root desktop account
+  ansible.builtin.assert:
+    that: ansible_facts.getent_passwd[rdp_user][1] | int > 0
+
+- name: Install the Ubuntu desktop, headless session and RDP dependencies
+  ansible.builtin.apt:
+    name:
+      - ubuntu-desktop-minimal
+      - gdm3
+      - gnome-remote-desktop
+      - dbus-user-session
+      - openssl
+      - acl
+    state: present
+    policy_rc_d: 101
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+
+- name: Enable the user's systemd manager at boot
+  ansible.builtin.command: loginctl enable-linger {{ rdp_user }}
+  args:
+    creates: "/var/lib/systemd/linger/{{ rdp_user }}"
+
+- name: Wait for the user manager
+  ansible.builtin.wait_for:
+    path: "{{ rdp_runtime }}/bus"
+    timeout: 30
+  when: not ansible_check_mode
+
+- name: Check for the desktop tools and user bus
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /usr/bin/grdctl
+    - "{{ rdp_runtime }}/bus"
+    - /usr/lib/systemd/system/gnome-headless-session@.service
+  register: rdp_prerequisites
+
+- name: Require the GDM headless session and the user bus after installation
+  ansible.builtin.assert:
+    that: item.stat.exists
+    fail_msg: "Missing {{ item.item }}. Check the installed Ubuntu desktop and GDM packages."
+  loop: "{{ rdp_prerequisites.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: not ansible_check_mode
+
+- name: Configure GNOME once the desktop packages and user bus exist
+  ansible.builtin.include_tasks: desktop.yml
+  when: rdp_prerequisites.results | map(attribute='stat.exists') | min
+  vars:
+    rdp_environment:
+      HOME: "{{ rdp_home }}"
+      XDG_RUNTIME_DIR: "{{ rdp_runtime }}"
+      DBUS_SESSION_BUS_ADDRESS: "unix:path={{ rdp_runtime }}/bus"
+      LC_ALL: C
+
+- name: Configure the separate Windows VM forward
+  ansible.builtin.import_tasks: nightcity.yml
+  when: rdp_nightcity | bool

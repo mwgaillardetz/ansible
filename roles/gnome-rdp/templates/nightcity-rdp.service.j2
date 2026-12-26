@@ -1,0 +1,9 @@
+[Unit]
+Description=Proxy RDP connections to the nightcity Windows VM
+Requires=nightcity-rdp.socket
+After=libvirtd.service
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd {{ rdp_nightcity_destination }}
+PrivateTmp=yes
+NoNewPrivileges=yes
