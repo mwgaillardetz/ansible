@@ -1,0 +1,48 @@
+---
+- name: Install the Windows VM proxy and socket
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - nightcity-rdp.service
+    - nightcity-rdp.socket
+  register: rdp_proxy
+
+- name: Create the socket override directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/nightcity-rdp.socket.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Allow the socket to start before the LAN address is assigned
+  ansible.builtin.copy:
+    src: freebind.conf
+    dest: /etc/systemd/system/nightcity-rdp.socket.d/freebind.conf
+  register: rdp_freebind
+
+- name: Secure the socket override without restarting the proxy for permission changes
+  ansible.builtin.file:
+    path: /etc/systemd/system/nightcity-rdp.socket.d/freebind.conf
+    owner: root
+    group: root
+    mode: "0644"
+  when: not ansible_check_mode or not rdp_freebind.changed
+
+- name: Release the previous proxy socket when its configuration changes
+  ansible.builtin.systemd_service:
+    name: nightcity-rdp.service
+    daemon_reload: true
+    state: stopped
+  when: not ansible_check_mode and (rdp_proxy.changed or rdp_freebind.changed)
+
+- name: Enable the socket-activated Windows VM forward
+  ansible.builtin.systemd_service:
+    name: nightcity-rdp.socket
+    enabled: true
+    state: "{{ 'restarted' if rdp_proxy.changed or rdp_freebind.changed else 'started' }}"
+  when: not ansible_check_mode or not rdp_proxy.changed

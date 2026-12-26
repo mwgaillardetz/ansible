@@ -1,0 +1,158 @@
+---
+- name: Check for another graphical session before changing the login mode
+  ansible.builtin.command: loginctl show-user {{ rdp_user }} -p Display --value
+  register: rdp_display
+  check_mode: false
+  changed_when: false
+
+- name: Check whether GDM already owns the headless desktop
+  ansible.builtin.command: systemctl is-active {{ rdp_session }}
+  register: rdp_running
+  check_mode: false
+  changed_when: false
+  failed_when: rdp_running.rc not in [0, 3]
+
+- name: Avoid taking over an existing interactive desktop
+  ansible.builtin.assert:
+    that: rdp_display.stdout == '' or rdp_running.rc == 0
+    fail_msg: "Save your work and log {{ rdp_user }} out of the graphical desktop, then apply over SSH."
+
+- name: Check for an existing machine-wide FreeRDP registry
+  ansible.builtin.stat:
+    path: /etc/FreeRDP/FreeRDP/HKLM.reg
+    checksum_algorithm: sha256
+  register: rdp_registry
+
+- name: Protect unrelated FreeRDP settings
+  ansible.builtin.assert:
+    that: not rdp_registry.stat.exists or rdp_registry.stat.checksum == (lookup('file', 'HKLM.reg', rstrip=false) | hash('sha256'))
+    fail_msg: An existing FreeRDP registry differs from files/HKLM.reg. Review the Server ExtSecurity setting before applying.
+
+- name: Prepare the desktop settings and credentials before switching listeners
+  ansible.builtin.import_tasks: user.yml
+  become_user: "{{ rdp_user }}"
+  environment: "{{ rdp_environment }}"
+
+- name: Create the FreeRDP server registry directory
+  ansible.builtin.file:
+    path: /etc/FreeRDP/FreeRDP
+    state: directory
+    mode: "0755"
+
+- name: Disable HYBRID_EX negotiation for mobile clients while keeping NLA
+  ansible.builtin.copy:
+    src: HKLM.reg
+    dest: /etc/FreeRDP/FreeRDP/HKLM.reg
+    mode: "0644"
+  register: rdp_freerdp
+
+- name: Leave the physical console at the GDM greeter
+  ansible.builtin.replace:
+    path: /etc/gdm3/custom.conf
+    regexp: '(?i)^[ \t]*(AutomaticLoginEnable|TimedLoginEnable)[ \t]*=[ \t]*(true|yes|1)[ \t]*$'
+    replace: '\1=False'
+
+- name: Create a per-account GDM service override directory
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ rdp_session }}.d"
+    state: directory
+    mode: "0755"
+
+- name: Use the static GDM account for system bus authentication at boot
+  ansible.builtin.copy:
+    src: local-user.conf
+    dest: "/etc/systemd/system/{{ rdp_session }}.d/local-user.conf"
+    mode: "0644"
+  register: rdp_gdm_override
+
+- name: Look for the old Remote Login watchdog
+  ansible.builtin.stat:
+    path: /etc/systemd/system/rdp-recovery.timer
+  register: rdp_watchdog
+
+- name: Retire the watchdog that restarts the old system listener
+  ansible.builtin.systemd_service:
+    name: rdp-recovery.timer
+    enabled: false
+    state: stopped
+  when: rdp_watchdog.stat.exists
+
+- name: Check system Remote Login
+  ansible.builtin.command: grdctl --system status
+  environment:
+    LC_ALL: C
+  changed_when: false
+  check_mode: false
+  register: rdp_system_status
+
+- name: Turn off Remote Login in GNOME
+  ansible.builtin.command: grdctl --system rdp disable
+  when: "'Status: enabled' in rdp_system_status.stdout"
+
+- name: Keep the system RDP port free for the user daemon
+  ansible.builtin.systemd_service:
+    name: gnome-remote-desktop.service
+    enabled: false
+    state: stopped
+
+- name: Disable Desktop Sharing and Remote Login handover for this account
+  become_user: "{{ rdp_user }}"
+  environment: "{{ rdp_environment }}"
+  ansible.builtin.systemd_service:
+    scope: user
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  loop:
+    - gnome-remote-desktop.service
+    - gnome-remote-desktop-handover.service
+
+- name: Check the default boot target
+  ansible.builtin.command: systemctl get-default
+  register: rdp_default_target
+  changed_when: false
+  check_mode: false
+
+- name: Select the graphical target for subsequent boots
+  ansible.builtin.command: systemctl set-default graphical.target
+  when: rdp_default_target.stdout != 'graphical.target'
+
+- name: Start the persistent GNOME desktop and its required GDM service
+  ansible.builtin.systemd_service:
+    name: "{{ rdp_session }}"
+    daemon_reload: "{{ rdp_gdm_override.changed }}"
+    enabled: true
+    state: started
+
+- name: Start RDP in the desktop user's session
+  become_user: "{{ rdp_user }}"
+  environment: "{{ rdp_environment }}"
+  block:
+    - name: Wait for GNOME to be ready
+      ansible.builtin.command: systemctl --user is-active gnome-session.target
+      changed_when: false
+      register: rdp_gnome_ready
+      until: rdp_gnome_ready.rc == 0
+      retries: 30
+      delay: 2
+      when: not ansible_check_mode
+
+    - name: Enable headless RDP and reload only its daemon on configuration changes
+      ansible.builtin.systemd_service:
+        scope: user
+        name: gnome-remote-desktop-headless.service
+        enabled: true
+        state: >-
+          {{ 'restarted' if rdp_freerdp.changed or rdp_settings.changed
+             or rdp_cert.changed or rdp_credentials.changed else 'started' }}
+
+    - name: Confirm that the headless daemon owns the requested port
+      ansible.builtin.shell: |
+        pid=$(systemctl --user show gnome-remote-desktop-headless.service -p MainPID --value)
+        test "$pid" -gt 0 && ss -Hltnp 'sport = :{{ rdp_port | int }}' | grep -F "pid=$pid,"
+      register: rdp_listener
+      changed_when: false
+      until: rdp_listener.rc == 0
+      retries: 15
+      delay: 2
+      when: not ansible_check_mode

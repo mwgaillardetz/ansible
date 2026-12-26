@@ -1,0 +1,12 @@
+---
+- name: Set up a persistent GNOME RDP desktop
+  hosts: "{{ target | default('rdp') }}"
+  become: true
+  vars_prompt:
+    - name: rdp_password
+      prompt: "RDP password for initial setup (leave blank to keep existing credentials)"
+      private: true
+      confirm: true
+      default: ""
+  roles:
+    - role: ../roles/gnome-rdp

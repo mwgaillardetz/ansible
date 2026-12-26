@@ -1,0 +1,114 @@
+---
+- name: Check for saved headless credentials without displaying them
+  ansible.builtin.command: grdctl --headless status
+  register: rdp_status
+  check_mode: false
+  changed_when: false
+
+- name: Decide whether to provision RDP credentials
+  ansible.builtin.set_fact:
+    rdp_set_password: "{{ rdp_rotate_credentials | bool or 'Password: (hidden)' not in rdp_status.stdout or 'Username: (hidden)' not in rdp_status.stdout }}"
+
+- name: Require a nonempty single-line RDP password for setup or rotation
+  ansible.builtin.assert:
+    that:
+      - rdp_password | default('') | length > 1
+      - rdp_password.splitlines() == [rdp_password]
+    fail_msg: Provide rdp_password with the private prompt or Ansible Vault.
+  when: rdp_set_password and not ansible_check_mode
+
+# Reuse the original server's identity when adopting the working installation.
+- name: Look for the original TLS key
+  ansible.builtin.stat:
+    path: "{{ rdp_home }}/gnome-headless-trial/certificates/tls.key"
+    get_checksum: false
+    get_mime: false
+  register: rdp_original_key
+
+- name: Select the private certificate directory
+  ansible.builtin.set_fact:
+    rdp_tls: "{{ rdp_home }}/{{ 'gnome-headless-trial' if rdp_original_key.stat.exists else '.local/share/gnome-remote-desktop' }}/certificates"
+
+- name: Restrict access to the certificate directory
+  ansible.builtin.file:
+    path: "{{ rdp_tls }}"
+    state: directory
+    mode: "0700"
+
+- name: Generate a host-specific TLS key once
+  ansible.builtin.command:
+    argv: [openssl, genrsa, -out, "{{ rdp_tls }}/tls.key", "3072"]
+    creates: "{{ rdp_tls }}/tls.key"
+  register: rdp_key
+
+- name: Protect the TLS key
+  ansible.builtin.file:
+    path: "{{ rdp_tls }}/tls.key"
+    mode: "0600"
+  when: not ansible_check_mode or not rdp_key.changed
+
+- name: Check whether the certificate has at least 30 days left
+  ansible.builtin.command:
+    argv: [openssl, x509, -in, "{{ rdp_tls }}/tls.crt", -noout, -checkend, "2592000"]
+  register: rdp_expiry
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Issue or renew the desktop certificate
+  ansible.builtin.command:
+    argv:
+      - openssl
+      - req
+      - -new
+      - -x509
+      - -key
+      - "{{ rdp_tls }}/tls.key"
+      - -out
+      - "{{ rdp_tls }}/tls.crt"
+      - -days
+      - "365"
+      - -subj
+      - "/CN={{ ansible_facts.hostname }}"
+      - -addext
+      - "subjectAltName=DNS:{{ ansible_facts.hostname }},IP:{{ rdp_address }}"
+  when: rdp_key.changed or rdp_expiry.rc != 0
+  register: rdp_cert
+
+# Supplying both lines to grdctl on stdin can lose the second line in GNOME 50.
+- name: Set the RDP credentials with only the password on stdin
+  ansible.builtin.command:
+    argv: [grdctl, --headless, rdp, set-credentials, "{{ rdp_user }}"]
+    stdin: "{{ rdp_password }}"
+  no_log: true
+  when: rdp_set_password and not ansible_check_mode
+  register: rdp_credentials
+
+- name: Read the desktop and headless RDP settings
+  ansible.builtin.command:
+    argv: [gsettings, get, "{{ item.0 }}", "{{ item.1 }}"]
+  loop:
+    - [org.gnome.desktop.session, idle-delay, 'uint32 0']
+    - [org.gnome.desktop.screensaver, idle-activation-enabled, 'false']
+    - [org.gnome.desktop.screensaver, lock-enabled, 'false']
+    - [org.gnome.settings-daemon.plugins.power, sleep-inactive-ac-type, "'nothing'"]
+    - [org.gnome.settings-daemon.plugins.power, sleep-inactive-battery-type, "'nothing'"]
+    - [org.gnome.desktop.remote-desktop.rdp, enable, 'false']
+    - [org.gnome.desktop.remote-desktop.rdp, tls-key, "'{{ rdp_tls }}/tls.key'"]
+    - [org.gnome.desktop.remote-desktop.rdp, tls-cert, "'{{ rdp_tls }}/tls.crt'"]
+    - [org.gnome.desktop.remote-desktop.rdp.headless, auth-methods, "['credentials']"]
+    - [org.gnome.desktop.remote-desktop.rdp.headless, negotiate-port, 'false']
+    - [org.gnome.desktop.remote-desktop.rdp.headless, port, "uint16 {{ rdp_port }}"]
+    - [org.gnome.desktop.remote-desktop.rdp.headless, enable, 'true']
+  register: rdp_current
+  check_mode: false
+  changed_when: false
+
+- name: Keep the desktop awake and bind headless RDP to one fixed port
+  ansible.builtin.command:
+    argv: [gsettings, set, "{{ item.item.0 }}", "{{ item.item.1 }}", "{{ item.item.2 }}"]
+  loop: "{{ rdp_current.results }}"
+  loop_control:
+    label: "{{ item.item.0 }} {{ item.item.1 }}"
+  when: item.stdout != item.item.2
+  register: rdp_settings

@@ -1,0 +1,9 @@
+[Unit]
+Description=RDP listener for the nightcity Windows VM
+
+[Socket]
+ListenStream={{ rdp_nightcity_listen }}:{{ rdp_nightcity_port }}
+Accept=no
+
+[Install]
+WantedBy=sockets.target
